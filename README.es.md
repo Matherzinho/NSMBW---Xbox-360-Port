@@ -8,6 +8,14 @@ Port nativo de *New Super Mario Bros. Wii* para Xbox 360 con RGH o JTAG, por **M
 
 > **Este repositorio no incluye el juego.** Necesitas tu propio disco **europeo (PAL), Revisión 1**. Aquí no hay archivos, gráficos, sonidos ni código de Nintendo. Proyecto de fans, sin relación con Nintendo ni Microsoft.
 
+### [⬇️ Descargar el port para Xbox 360](https://github.com/Matherzinho/NSMBW---Xbox-360-Port/releases/latest/download/NSMBW360-Xbox360.zip)
+
+Gratis. Después sigue los pasos de [Instalación](#instalación).
+
+## Tráiler
+
+[![Mira el tráiler en YouTube (en inglés)](docs/imagens/trailer.jpg)](https://www.youtube.com/watch?v=jxwMmnH8pqc)
+
 ## Canales
 
 Sigue los ports y los videos en YouTube: [Matherzin](https://www.youtube.com/@matherzin) · [Lil Matt](https://www.youtube.com/@LilMattGaming)
@@ -39,19 +47,62 @@ Probado de principio a fin en una Xbox 360 real: los 101 niveles abiertos y en f
 
 ## Instalación
 
-1. En el PC, abre el disco en [Dolphin](https://dolphin-emu.org/): clic derecho en el juego > **Propiedades** > **Sistema de archivos**. Clic derecho en **Partición de datos** > **Extraer partición**. Obtendrás las carpetas `files` y `sys`.
-2. Pon todo en la misma carpeta de la consola, por ejemplo `Hdd1\ports\New Super Mario Bros Wii`:
+**Necesitas:**
 
-   ```text
-   NSMBW360.xex     creado en "Haz tu propia build"
+- una Xbox 360 con **RGH o JTAG** y Aurora;
+- la copia de **tu propio disco** de *New Super Mario Bros. Wii*, versión **europea (PAL), Revisión 1**. Para copiar tu disco en una Wii, mira la [guía de Dolphin](https://dolphin-emu.org/docs/guides/ripping-games/) (en inglés);
+- un PC con [Dolphin](https://dolphin-emu.org/), solo para abrir la copia del disco;
+- unos **800 MB libres** en la consola.
+
+### 1. Descarga el port
+
+Descarga [NSMBW360-Xbox360.zip](https://github.com/Matherzinho/NSMBW---Xbox-360-Port/releases/latest/download/NSMBW360-Xbox360.zip) y extráelo. Dentro hay una carpeta lista, `New Super Mario Bros Wii`.
+
+### 2. Saca las carpetas `files` y `sys` de tu disco
+
+1. Abre Dolphin y haz clic derecho en el juego > **Propiedades**.
+2. En la pestaña **Sistema de archivos**, clic derecho en **Partición de datos** > **Extraer la partición entera...**
+3. Elige la carpeta `New Super Mario Bros Wii` del paso 1.
+
+La carpeta debe quedar así:
+
+```text
+New Super Mario Bros Wii\
+   NSMBW360.xex     de la descarga
    files\           de tu disco
    sys\             de tu disco
-   ```
-3. Abre `NSMBW360.xex` desde Aurora. La primera vez, el juego prepara los archivos (necesita unos 350 MB libres) y pregunta el idioma.
+```
+
+### 3. Copia la carpeta a la consola
+
+Elige la forma que prefieras:
+
+| Forma | Cómo hacerlo |
+|---|---|
+| **Memoria USB o disco externo** | Formatea en **FAT32**, copia la carpeta entera y conéctala a la consola. Puedes jugar desde ahí o copiarla al disco interno con el administrador de archivos de Aurora. |
+| **Red (FTP)** | En el PC, abre [FileZilla](https://filezilla-project.org/). En **Servidor**, escribe la IP que muestra Aurora; usuario y contraseña por defecto de Aurora: `xboxftp`; puerto `21`. Arrastra la carpeta a `Hdd1`, por ejemplo a `Hdd1\Games`. |
+
+### 4. Abre y juega
+
+1. En Aurora, abre el administrador de archivos, entra en la carpeta y abre `NSMBW360.xex`.
+2. La primera vez, el juego prepara los archivos. Tarda más o menos un minuto y solo ocurre una vez.
+3. Elige el idioma y pulsa **A**. ¡Listo!
+
+Para ver el juego en la biblioteca de Aurora: **Start** > **Settings** > **Content** > **Manage Paths**, añade la carpeta donde pusiste el juego y ejecuta **Scan**.
+
+### Si algo sale mal
+
+| Qué pasa | Qué hacer |
+|---|---|
+| El juego dice que los archivos están incompletos o son de otra versión | Comprueba que `files` y `sys` estén junto a `NSMBW360.xex` y que el disco sea el europeo, Revisión 1. Si es así, copia las dos carpetas de nuevo. |
+| Solo aparece la carpeta `DATA` | Extrajiste el disco entero. Usa las carpetas `files` y `sys` que hay dentro. |
+| La consola no reconoce la memoria USB | Formatéala en FAT32. NTFS y exFAT no funcionan. |
+| FileZilla no conecta | El PC y la consola deben estar en la misma red, con Aurora abierta y el FTP activado en sus ajustes. |
+| Otro problema | Abre una [issue](https://github.com/Matherzinho/NSMBW---Xbox-360-Port/issues) y adjunta `nsmbw360.log`, que está en la carpeta del juego. |
 
 El Title ID es `4E534D57`: úsalo para aplicar la carátula en Aurora. La partida está en `NAND\title\00010004\534d4e50\wiimj2d.sav`, dentro de la carpeta del juego.
 
-## Haz tu propia build
+## Para programadores: haz tu propia build
 
 Necesitas Linux o WSL (Debian o Ubuntu), el **.NET 8 SDK**, unos 20 GB libres y las carpetas `files` y `sys` de tu disco.
 

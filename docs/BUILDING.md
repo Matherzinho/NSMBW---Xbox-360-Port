@@ -24,7 +24,7 @@ translation makes holds the game's code: use it only on your console and don't s
 ## 2. Extract the disc
 
 In [Dolphin](https://dolphin-emu.org/): right-click the game > **Properties** > **Filesystem** > right-click **Data
-Partition** > **Extract Partition**. The folder you choose gets `files` and `sys`.
+Partition** > **Extract Entire Partition...**. The folder you choose gets `files` and `sys`.
 
 ## 3. Download the project and its dependencies
 

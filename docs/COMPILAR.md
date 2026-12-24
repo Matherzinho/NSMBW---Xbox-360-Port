@@ -24,7 +24,7 @@ a tradução gera contém código do jogo: use só no seu console e não compart
 ## 2. Extraia o disco
 
 No [Dolphin](https://dolphin-emu.org/): botão direito no jogo > **Propriedades** > **Sistema de arquivos** > botão
-direito em **Partição de dados** > **Extrair partição**. A pasta escolhida fica com `files` e `sys`.
+direito em **Partição de dados** > **Extrair Partição Inteira...**. A pasta escolhida fica com `files` e `sys`.
 
 ## 3. Baixe o projeto e as dependências
 
