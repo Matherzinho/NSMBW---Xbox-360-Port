@@ -27,7 +27,7 @@ Acompanhe os ports e os vídeos no YouTube: [Matherzin](https://www.youtube.com/
 - Controle do Xbox 360 com vibração e botões configuráveis.
 - **Seis idiomas:** português do Brasil, inglês, espanhol, francês, alemão e italiano. O português é montado no console a partir do seu disco.
 - Menu de opções dentro do jogo: idioma, vibração, tela 16:9 ou 4:3, contador de FPS, volumes e controles.
-- Save automático na pasta do jogo.
+- O save fica na pasta do jogo.
 
 Testado do início ao fim em um Xbox 360 real: as 101 fases abertas e rodando, a cena final, os créditos e o save.
 
