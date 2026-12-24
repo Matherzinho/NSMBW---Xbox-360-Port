@@ -2,15 +2,15 @@
 
 [Português (Brasil)](README.md) · [English](README.en.md) · **Español**
 
+### [⬇️ Descargar el port para Xbox 360](https://github.com/Matherzinho/NSMBW---Xbox-360-Port/releases/latest/download/NSMBW360-Xbox360.zip)
+
+Gratis. Después sigue los pasos de [Instalación](#instalación).
+
 ![New Super Mario Bros. Wii — Xbox 360](docs/capas/NSMBW360-capa-ES.jpg)
 
 Port nativo de *New Super Mario Bros. Wii* para Xbox 360 con RGH o JTAG, por **Matherzin / Lil Matt**. El código del juego se traduce a C++ y funciona directamente en el procesador de la consola, sin emulador.
 
-> **Este repositorio no incluye el juego.** Necesitas tu propio disco **europeo (PAL), Revisión 1**. Aquí no hay archivos, gráficos, sonidos ni código de Nintendo. Proyecto de fans, sin relación con Nintendo ni Microsoft.
-
-### [⬇️ Descargar el port para Xbox 360](https://github.com/Matherzinho/NSMBW---Xbox-360-Port/releases/latest/download/NSMBW360-Xbox360.zip)
-
-Gratis. Después sigue los pasos de [Instalación](#instalación).
+> **Este repositorio no incluye el juego.** Necesitas tu propio disco **europeo (PAL), Revisión 1**. Ningún archivo del juego (gráficos, sonidos o niveles) está aquí ni en la descarga. Proyecto de fans, sin relación con Nintendo ni Microsoft.
 
 ## Tráiler
 
