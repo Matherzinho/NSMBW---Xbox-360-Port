@@ -1,0 +1,773 @@
+extern "C" { unsigned g_audT[8]; }   // XN_EFAB: the audio tick
+#include "memory.h"
+#include "guest_interrupt_context.h"
+#include "hle_stubs.h"
+#include "ppc_runtime.h"
+#include "audio_backend.h"
+#include "ax_dsp.h"
+#include "music_attenuation.h"
+#include "runtime_log.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <mutex>
+#include <vector>
+
+namespace {
+constexpr uint32_t kDefaultSampleRate = 32000u;
+constexpr uint32_t kAudioChannels = 2u;
+constexpr uint32_t kBytesPerSample = 2u;
+// The four AI library globals this HLE stands in for. Both titles link the same SDK but at
+// their own addresses, so they are selected per product. NSMBW's were read off its own AIInit
+// (0x8019F330): it stores its callback_stack_switch argument to r13-0x51B4, zeroes the DMA
+// callback at r13-0x51B0, and sets the init flag at r13-0x51E8 last; the DMA interrupt handler
+// at 0x8019F4EC sets and clears the busy flag at r13-0x51E4. r13 is 0x8042F980 for NSMBW.
+// The relative layout matches MKW's (initialized/busy adjacent, stack-switch/dma-callback
+// adjacent), which is the cross-check that these are the same four variables.
+#ifdef MKW_RUNTIME_PRODUCT_NSMBW
+constexpr uint32_t kAIInitializedAddr = 0x8042A798u;
+constexpr uint32_t kAICallbackBusyAddr = 0x8042A79Cu;
+constexpr uint32_t kAICallbackStackSwitchAddr = 0x8042A7CCu;
+constexpr uint32_t kAIDmaCallbackAddr = 0x8042A7D0u;
+#else
+constexpr uint32_t kAIInitializedAddr = 0x80386448u;
+constexpr uint32_t kAICallbackBusyAddr = 0x8038644Cu;
+constexpr uint32_t kAICallbackStackSwitchAddr = 0x8038647Cu;
+constexpr uint32_t kAIDmaCallbackAddr = 0x80386480u;
+#endif
+
+// Max completed 3 ms DMA blocks delivered per tick. Draining several at once catches up
+// backlog from a long frame without letting a large stall spiral into an unbounded loop.
+constexpr int kMaxBlocksPerTick = 40;
+
+struct AIDmaState {
+    std::mutex mutex;
+    uint32_t startAddr = 0;
+    uint32_t registerStartAddr = 0;
+    uint32_t length = 0;
+    uint32_t callback = 0;
+    bool enabled = false;
+    uint32_t sampleRate = kDefaultSampleRate;
+    uint32_t bytesLeft = 0;
+    double accumulatorSeconds = 0.0;
+    bool tickActive = false;
+    bool loggedBackendFailure = false;
+    bool loggedMissingCallback = false;
+    bool loggedAccessFailure = false;
+};
+
+AIDmaState g_ai{};
+
+// Audio degradation is invisible to the player except as silence, so every
+// notice below reaches stderr unconditionally. The ones that sit on the
+// per-DMA-frame path keep their one-shot latch in g_ai.
+void ReportAudioProblem(const char* who, const char* what) {
+    RT_LOGF(RT_TAG_AUDIO, "%s: %s\n", who, what);
+    std::fflush(stderr);
+}
+
+bool EnsureAudioBackend(uint32_t sampleRate) {
+    return AudioBackend::Instance().Init(sampleRate, kAudioChannels);
+}
+
+uint32_t EncodeAIDmaStartRegister(uint32_t startAddr) {
+    return startAddr & 0x1fffffe0u;
+}
+
+uint32_t EncodeAIDmaLengthRegister(uint32_t length) {
+    return length & 0x000fffe0u;
+}
+
+bool PushAudioBlock(uint32_t startAddr, uint32_t length) {
+    if (startAddr == 0 || length == 0) {
+        return false;
+    }
+    const uint32_t bytes = length;
+    const uint8_t* src = nullptr;
+    try {
+        src = static_cast<const uint8_t*>(Memory::GetPointer(startAddr, bytes));
+    } catch (const Memory::AccessViolation&) {
+        src = nullptr;
+    }
+
+    if (src) {
+        return AudioBackend::Instance().PushWiiAiSamplesBE16(src, bytes);
+    }
+
+    const uint32_t sampleCount = bytes / kBytesPerSample;
+    if (sampleCount == 0) {
+        return false;
+    }
+    std::vector<int16_t> samples(sampleCount);
+    try {
+        for (uint32_t i = 0; i < sampleCount; ++i) {
+            const uint32_t addr = startAddr + i * kBytesPerSample;
+            samples[i] = static_cast<int16_t>(Memory::Read16(addr));
+        }
+    } catch (const Memory::AccessViolation&) {
+        return false;
+    }
+    // Memory::Read16 has converted endianness, but the Wii AI frame order is
+    // still right, left. Convert it to the host's left, right convention.
+    for (uint32_t i = 0; i + 1 < sampleCount; i += 2) {
+        std::swap(samples[i], samples[i + 1]);
+    }
+    return AudioBackend::Instance().PushSamplesLE16(samples.data(), samples.size());
+}
+
+} // namespace
+
+extern "C" void AIClockInit_801A1138(uint32_t clock_mode)
+{
+    // clock_mode is unused: AID/DSP rate is controlled separately by AI state, and
+    // treating it as a sample-rate switch would break Wii AX's normal 32 kHz cadence.
+    (void)clock_mode;
+    uint32_t rate = kDefaultSampleRate;
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        rate = g_ai.sampleRate;
+    }
+    if (!EnsureAudioBackend(rate)) {
+        ReportAudioProblem("__AIClockInit", "audio backend init failed");
+    }
+}
+
+PPC_NATIVE_OVERRIDE_VOID(801A1138, AIClockInit_801A1138, (uint32_t clock_mode), (clock_mode));
+
+extern "C" void OSInitAudioSystem_801A1358()
+{
+    AIClockInit_801A1138(1);
+    AxDspHle::InitAram();
+    AxDspHle::Init();
+    if (!EnsureAudioBackend(kDefaultSampleRate)) {
+        ReportAudioProblem("__OSInitAudioSystem", "audio backend init failed");
+    }
+}
+
+PPC_NATIVE_OVERRIDE_VOID(801A1358, OSInitAudioSystem_801A1358, (), ());
+
+extern "C" void OSStopAudioSystem_801A1520()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        g_ai.enabled = false;
+        g_ai.registerStartAddr = 0;
+        g_ai.bytesLeft = 0;
+        g_ai.accumulatorSeconds = 0.0;
+    }
+    AxDspHle::Stop();
+}
+
+PPC_NATIVE_OVERRIDE_VOID(801A1520, OSStopAudioSystem_801A1520, (), ());
+
+
+
+// Do NOT stub Audio__Manager__Init_80717150 / Audio__Manager__InitSelf_8071724c: they must
+// run translated to init AudioHandleHolder::sInstance, or createSceneSoundManager NULL-vtable crashes.
+
+
+extern "C" void AIInit_801240b0(uint32_t callback_stack_switch)
+{
+    const uint32_t rate = kDefaultSampleRate;
+    uint32_t initialized = 0;
+    const bool alreadyInitialized = Memory::TryRead32(kAIInitializedAddr, initialized) && initialized == 1u;
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        g_ai.sampleRate = rate;
+        if (!alreadyInitialized) {
+            g_ai.callback = 0;
+            g_ai.loggedMissingCallback = false;
+            g_ai.loggedAccessFailure = false;
+        }
+    }
+    if (!alreadyInitialized) {
+        Memory::TryWrite32(kAIDmaCallbackAddr, 0);
+        Memory::TryWrite32(kAICallbackBusyAddr, 0);
+        Memory::TryWrite32(kAICallbackStackSwitchAddr, callback_stack_switch);
+        Memory::TryWrite32(kAIInitializedAddr, 1);
+    }
+    if (!EnsureAudioBackend(rate)) {
+        ReportAudioProblem("AIInit", "audio backend init failed");
+    } else {
+        RT_LOG(RT_TAG_AUDIO) << "AIInit_801240b0 called: Audio subsystem initialized (HLE)" << std::endl;
+    }
+}
+
+PPC_NATIVE_OVERRIDE_VOID(801240b0, AIInit_801240b0, (uint32_t callback_stack_switch), (callback_stack_switch));
+
+extern "C" uint32_t AICheckInit_80124094()
+{
+    uint32_t initialized = 0;
+    Memory::TryRead32(kAIInitializedAddr, initialized);
+    return initialized;
+}
+REGISTER_NATIVE_FUNCTION(0x80124094, AICheckInit_80124094);
+
+
+
+extern "C" void DSPInit_8015d444()
+{
+    AxDspHle::Init();
+    RT_LOG(RT_TAG_AUDIO) << "DSPInit_8015d444 called: DSP hardware boundary initialized (HLE)" << std::endl;
+}
+
+PPC_NATIVE_OVERRIDE_VOID(8015d444, DSPInit_8015d444, (), ());
+
+extern "C" uint32_t DSPCheckInit_8015d504()
+{
+    return AxDspHle::CheckInit();
+}
+REGISTER_NATIVE_FUNCTION(0x8015D504, DSPCheckInit_8015d504);
+
+extern "C" uint32_t DSPAddTask_8015d50c(uint32_t task_ptr)
+{
+    return AxDspHle::AddTask(task_ptr);
+}
+REGISTER_NATIVE_FUNCTION(0x8015D50C, DSPAddTask_8015d50c);
+
+extern "C" void __DSP_boot_task_8015dc60(uint32_t task_ptr)
+{
+    AxDspHle::AssertTask(task_ptr);
+    RT_LOG(RT_TAG_AUDIO) << "__DSP_boot_task called: booted DSP task at 0x"
+              << std::hex << task_ptr << std::dec << std::endl;
+}
+
+PPC_NATIVE_OVERRIDE_VOID(8015dc60, __DSP_boot_task_8015dc60, (uint32_t task_ptr), (task_ptr));
+
+
+extern "C" void __AXOutInitDSP_801269bc(CpuContext* ctx)
+{
+    AxDspHle::InitForAXOut(ctx);
+    RT_LOG(RT_TAG_AUDIO) << "__AXOutInitDSP called: native AX/DSP HLE initialized." << std::endl;
+}
+
+PPC_NATIVE_OVERRIDE_VOID(801269bc, __AXOutInitDSP_801269bc, (CpuContext* ctx), (ctx));
+
+
+
+extern "C" void AIInitDMA_80123fcc(uint32_t start_addr, uint32_t length)
+{
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    g_ai.startAddr = start_addr;
+    g_ai.registerStartAddr = EncodeAIDmaStartRegister(start_addr);
+    g_ai.length = EncodeAIDmaLengthRegister(length);
+    g_ai.bytesLeft = g_ai.length;
+}
+
+PPC_NATIVE_OVERRIDE_VOID(80123fcc, AIInitDMA_80123fcc, (uint32_t start_addr, uint32_t length), (start_addr, length));
+
+
+
+// AIRegisterDMACallback stores the callback in the guest global at 0x80386480.
+// Returns the old callback pointer.
+extern "C" uint32_t AIRegisterDMACallback_80123f88(uint32_t callback)
+{
+    uint32_t old_callback = 0;
+    Memory::TryRead32(kAIDmaCallbackAddr, old_callback);
+    Memory::TryWrite32(kAIDmaCallbackAddr, callback);
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        g_ai.callback = callback;
+        g_ai.loggedMissingCallback = false;
+    }
+    return old_callback;
+}
+PPC_NATIVE_OVERRIDE(80123f88, AIRegisterDMACallback_80123f88, uint32_t, (uint32_t callback), (callback));
+
+// AIStartDMA toggles the AI DMA control register on hardware. Keep the guest-visible
+// DMA state here and let the VI tick advance the hardware boundary.
+extern "C" void AIStartDMA_80124048()
+{
+    const uint32_t rate = kDefaultSampleRate;
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        g_ai.sampleRate = rate;
+        g_ai.enabled = true;
+        g_ai.bytesLeft = g_ai.length;
+    }
+    if (!EnsureAudioBackend(rate)) {
+        ReportAudioProblem("AIStartDMA", "audio backend init failed");
+    }
+}
+
+PPC_NATIVE_OVERRIDE_VOID(80124048, AIStartDMA_80124048, (), ());
+
+extern "C" uint32_t AIGetDMABytesLeft_8012405c()
+{
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    return g_ai.bytesLeft;
+}
+PPC_NATIVE_OVERRIDE(8012405C, AIGetDMABytesLeft_8012405c, uint32_t, (), ());
+
+extern "C" uint32_t AIGetDMAStartAddr_8012406c()
+{
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    return g_ai.registerStartAddr;
+}
+PPC_NATIVE_OVERRIDE(8012406C, AIGetDMAStartAddr_8012406c, uint32_t, (), ());
+
+extern "C" uint32_t AIGetDMALength_80124084()
+{
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    return g_ai.length;
+}
+PPC_NATIVE_OVERRIDE(80124084, AIGetDMALength_80124084, uint32_t, (), ());
+
+// Register-level view of the DMA state for runtime/src/hle/dsp.cpp, which maps the AI DMA
+// registers in the DSP block (0xCC005030-0xCC00503A) onto this HLE. Needed because NSMBW's
+// translator inlines AIStartDMA / AIGetDMABytesLeft / AIGetDMAStartAddr / AIGetDMALength into
+// their single AX call sites, so the guest reaches those registers directly there and an
+// address-level override cannot intercept it ("inlining defeats address-based
+// overrides").
+extern "C" uint32_t AI_HLE_DmaEnabled()
+{
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    return g_ai.enabled ? 1u : 0u;
+}
+
+extern "C" uint32_t AIGetDSPSampleRate_8012409c()
+{
+    std::lock_guard<std::mutex> lock(g_ai.mutex);
+    // SDK AIGetDSPSampleRate returns AIDFR^1: 0 for 32 kHz, 1 for 48 kHz.
+    return (g_ai.sampleRate == 48000u) ? 1u : 0u;
+}
+PPC_NATIVE_OVERRIDE(8012409C, AIGetDSPSampleRate_8012409c, uint32_t, (), ());
+
+extern "C" void DSPSendMailToDSP_8015d430(uint32_t mail)
+{
+    AxDspHle::SendMailToDSP(mail);
+}
+PPC_NATIVE_OVERRIDE_VOID(8015D430, DSPSendMailToDSP_8015d430, (uint32_t mail), (mail));
+
+extern "C" void SoundPlayerSetVolume_800a35e0(uint32_t soundPlayer, float volume)
+{
+    MusicAttenuation::SetSoundPlayerVolume(soundPlayer, volume);
+}
+
+PPC_NATIVE_OVERRIDE_VOID(800A35E0, SoundPlayerSetVolume_800a35e0,
+              (uint32_t soundPlayer, float volume), (soundPlayer, volume));
+
+extern "C" uint32_t DSPCheckMailToDSP_8015d3fc()
+{
+    return AxDspHle::CheckMailToDSP();
+}
+PPC_NATIVE_OVERRIDE(8015D3FC, DSPCheckMailToDSP_8015d3fc, uint32_t, (), ());
+
+extern "C" uint32_t DSPCheckMailFromDSP_8015d40c()
+{
+    return AxDspHle::CheckMailFromDSP();
+}
+REGISTER_NATIVE_FUNCTION(0x8015D40C, DSPCheckMailFromDSP_8015d40c);
+
+extern "C" uint32_t DSPReadMailFromDSP_8015d41c()
+{
+    return AxDspHle::ReadMailFromDSP();
+}
+REGISTER_NATIVE_FUNCTION(0x8015D41C, DSPReadMailFromDSP_8015d41c);
+
+extern "C" uint32_t DSPAssertTask_8015d57c(uint32_t taskPtr)
+{
+    return AxDspHle::AssertTask(taskPtr);
+}
+PPC_NATIVE_OVERRIDE(8015D57C, DSPAssertTask_8015d57c, uint32_t, (uint32_t taskPtr), (taskPtr));
+
+// Each delivered block runs the AI DMA callback and deferred AX task callbacks before the
+// next block, preserving the SoundThread/DSP interleave order real hardware provides.
+// NSMBW_LOG_AUDIO_BACKLOG: host time per stage of the block loop (mix-worker join, SDL push, the
+// guest's AI DMA callback, i.e. AX and nw4r::snd running as translated code).
+std::atomic<uint64_t> g_stageJoinNanos{0};
+std::atomic<uint64_t> g_stagePushNanos{0};
+std::atomic<uint64_t> g_stageCallbackNanos{0};
+extern std::atomic<uint64_t> g_pollCalls;
+extern std::atomic<uint64_t> g_pollNanos;
+
+namespace {
+// NSMBW_LOG_AUDIO_BACKLOG=1: every 2 s, the AI accumulator (wall-clock audio time owed to the guest
+// and not yet delivered as DMA blocks), blocks delivered vs. real time, and host time spent inside the
+// block loop (AX mix join + the guest's AI callback chain). A backlog that keeps growing means the
+// host cannot run the game's audio in real time.
+void LogAudioBacklog(int blocks, std::chrono::steady_clock::duration spent, double blockDuration)
+{
+    static const bool enabled = std::getenv("NSMBW_LOG_AUDIO_BACKLOG") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    static auto windowStart = std::chrono::steady_clock::now();
+    static uint64_t windowBlocks = 0;
+    static uint64_t windowTicks = 0;
+    static uint64_t windowCappedTicks = 0;
+    static std::chrono::steady_clock::duration windowSpent{};
+    windowBlocks += static_cast<uint64_t>(blocks);
+    ++windowTicks;
+    windowCappedTicks += blocks >= kMaxBlocksPerTick ? 1 : 0;
+    windowSpent += spent;
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - windowStart).count();
+    if (elapsed < 2.0) {
+        return;
+    }
+    double backlog = 0.0;
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        backlog = g_ai.accumulatorSeconds;
+    }
+    std::fprintf(stderr,
+                 "[nsmbw][audio] backlog=%.3f s blocks=%llu (%.0f%% of real time) ticks=%llu capped=%llu "
+                 "host time in block loop=%.0f ms per %.1f s\n",
+                 backlog, static_cast<unsigned long long>(windowBlocks),
+                 100.0 * static_cast<double>(windowBlocks) * blockDuration / elapsed,
+                 static_cast<unsigned long long>(windowTicks), static_cast<unsigned long long>(windowCappedTicks),
+                 std::chrono::duration<double, std::milli>(windowSpent).count(), elapsed);
+    std::fprintf(stderr, "[nsmbw][audio]   stages: mix-worker join %.1f ms, SDL push %.1f ms, guest callback %.1f ms\n",
+                 g_stageJoinNanos.exchange(0) / 1e6, g_stagePushNanos.exchange(0) / 1e6,
+                 g_stageCallbackNanos.exchange(0) / 1e6);
+    const uint64_t polls = g_pollCalls.exchange(0, std::memory_order_relaxed);
+    const uint64_t pollNanos = g_pollNanos.exchange(0, std::memory_order_relaxed);
+    std::fprintf(stderr, "[nsmbw][audio]   scheduler polls=%llu (%.0f/s) total poll time=%.1f ms per %.1f s\n",
+                 static_cast<unsigned long long>(polls), static_cast<double>(polls) / elapsed,
+                 static_cast<double>(pollNanos) / 1e6, elapsed);
+    windowStart = now;
+    windowBlocks = windowTicks = windowCappedTicks = 0;
+    windowSpent = {};
+}
+
+// Audio's share of the time (Xbox 360): see fix_audio_budget.py.
+double g_audioTokens = 0.01;
+std::chrono::steady_clock::time_point g_audioLast{};
+double AudioShare()
+{
+    static const double share = [] {
+#if defined(__PPC__)
+        FILE* f = std::fopen("game:" "\\" "audiofull.txt", "rb");
+        if (f) { std::fclose(f); return 100.0; }
+#endif
+        return 0.30;
+    }();
+    return share;
+}
+} // namespace
+
+uint32_t g_audioPollGap = 2u * 49875u;   // time base ticks between the polls inside a frame
+extern "C" { extern volatile uint32_t g_sndBusy; extern CpuContext* g_sndCtxPtr; void XnSndAfterCallback(CpuContext* ctx); void XnSndSyncSlow(CpuContext* ctx); uint32_t XnSndHeld(); }
+void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
+{
+    const bool own = ctx != nullptr && ctx == g_sndCtxPtr;   // on the sound engine's thread: its waits cost the game nothing
+    uint32_t startAddr = 0;
+    uint32_t length = 0;
+    uint32_t callback = 0;
+    uint32_t sampleRate = kDefaultSampleRate;
+    bool enabled = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        enabled = g_ai.enabled;
+        startAddr = g_ai.startAddr;
+        length = g_ai.length;
+        callback = g_ai.callback;
+        sampleRate = g_ai.sampleRate;
+
+        if (enabled && startAddr != 0 && length != 0 && sampleRate != 0) {
+            // SoundThread can hit the idle scheduler before the outer AXOut frame finishes;
+            // retain elapsed time here rather than recursively entering the singleton AI/AX device.
+            g_ai.accumulatorSeconds += static_cast<double>(deltaMicros) / 1'000'000.0;
+            if (g_ai.tickActive) {
+                return;
+            }
+            g_ai.tickActive = true;
+        }
+    }
+
+    if (!enabled || startAddr == 0 || length == 0 || sampleRate == 0) {
+        return;
+    }
+
+    // Resets tickActive on early return; the normal exit path disarms this and clears the
+    // flag itself while already holding the mutex, avoiding a redundant lock acquisition.
+    struct ActiveTickReset {
+        bool armed = true;
+        ~ActiveTickReset()
+        {
+            if (!armed) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(g_ai.mutex);
+            g_ai.tickActive = false;
+        }
+    } activeTickReset;
+
+    const double bytesPerSecond = static_cast<double>(sampleRate) * kAudioChannels * kBytesPerSample;
+    const double blockDuration = static_cast<double>(length) / bytesPerSecond;
+    if (blockDuration <= 0.0) {
+        return;
+    }
+
+    CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+    CpuContextScope scope(cpu);
+#if defined(XN_EFAB)
+    { static uint32_t last = 0; uint32_t a; __asm__ volatile("mftb %0" : "=r"(a)); const uint32_t d = a - last; last = a;
+      ++g_audT[4]; if (d > 5u * 49875u) { ++g_audT[5]; g_audT[6] += d; } }
+#endif
+
+    int blocksCompleted = 0;
+    const auto drainStart = std::chrono::steady_clock::now();
+    if (g_audioLast.time_since_epoch().count() != 0) {
+        g_audioTokens += std::chrono::duration<double>(drainStart - g_audioLast).count() * AudioShare();
+        // an earlier build/47: every hitch frame also spent ~21 ms here catching up (the 20 ms cap); 10 ms now, the rest dropped.
+        if (g_audioTokens > 0.010) g_audioTokens = 0.010;
+    }
+    g_audioLast = drainStart;
+    // in slow frames most of the audio poll was the game waiting on the mix worker.
+    // Skip that wait only while the backlog is under two blocks (6 ms): the block runs on a
+    // later poll and audio can never fall further behind (an earlier build skipped always: drops).
+    // zmixwait1.txt: always wait, as before.
+    // 4 blocks (12 ms) of lag before waiting; the output queue holds ~25 ms.
+    // zmixlag2.txt: 2 blocks, as in an earlier build.
+    auto MixLagBlocks = [] {
+        static const double n = [] {
+#if defined(__PPC__)
+            FILE* f = std::fopen("game:/zmixlag2.txt", "rb"); if (f) { std::fclose(f); return 2.0; }
+#endif
+            return 4.0;
+        }();
+        return n;
+    };
+    static const bool noWait = [] {
+#if defined(__PPC__)
+        FILE* f = std::fopen("game:/zmixwait1.txt", "rb"); if (f) { std::fclose(f); return false; }
+#endif
+        return true;
+    }();
+    while (true) {
+        if (noWait && !own && AxDspHle::MixWorkerBusy()) {
+            std::lock_guard<std::mutex> lock(g_ai.mutex);
+            if (g_ai.accumulatorSeconds < MixLagBlocks() * blockDuration) {
+                break;
+            }
+        }
+        // Claim the block in one critical section; sample-then-consume separately gains
+        // nothing since the callback below (the only reentrancy point) runs mutex-released.
+        {
+            std::lock_guard<std::mutex> lock(g_ai.mutex);
+            if (g_ai.accumulatorSeconds < blockDuration) {
+                break;
+            }
+            if (g_audioTokens <= 0.0 && !own) {
+                g_ai.accumulatorSeconds = 0.0;   // out of share: what is owed is dropped
+                break;
+            }
+            g_ai.accumulatorSeconds -= blockDuration;
+            g_ai.bytesLeft = 0;
+        }
+
+        // Everything below reads what the AX mix wrote (PushAudioBlock) or runs guest code
+        // that reads its PB write-back and aux buffers (__AXOutNewFrame via the AI DMA
+        // callback), so the mix worker must finish first; the join also publishes its
+        // aux-out shadow.
+        const auto stageJoin = std::chrono::steady_clock::now();
+        struct Charge { std::chrono::steady_clock::time_point t0; bool off; ~Charge() { if (!off) g_audioTokens -= std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } charge{stageJoin, own};
+#if defined(XN_EFAB)
+        {
+            uint32_t a, b; __asm__ volatile("mftb %0" : "=r"(a));
+            const bool busy = AxDspHle::MixWorkerBusy();
+            AxDspHle::JoinMixWorker();
+            __asm__ volatile("mftb %0" : "=r"(b));
+            ++g_audT[0]; if (busy) ++g_audT[1]; g_audT[2] += b - a; g_audT[3] += uint32_t(g_ai.accumulatorSeconds / blockDuration * 100.0);
+        }
+#endif
+        AxDspHle::JoinMixWorker();
+        const auto stagePush = std::chrono::steady_clock::now();
+        g_stageJoinNanos.fetch_add(static_cast<uint64_t>((stagePush - stageJoin).count()), std::memory_order_relaxed);
+
+        if (!EnsureAudioBackend(sampleRate)) {
+            std::lock_guard<std::mutex> lock(g_ai.mutex);
+            if (!g_ai.loggedBackendFailure) {
+                g_ai.loggedBackendFailure = true;
+                ReportAudioProblem("Audio", "audio backend unavailable; dropping samples");
+            }
+        } else {
+            const bool pushed = PushAudioBlock(startAddr, length);
+            g_stagePushNanos.fetch_add(
+                static_cast<uint64_t>((std::chrono::steady_clock::now() - stagePush).count()), std::memory_order_relaxed);
+            if (!pushed) {
+                std::lock_guard<std::mutex> lock(g_ai.mutex);
+                if (!g_ai.loggedAccessFailure) {
+                    g_ai.loggedAccessFailure = true;
+                    ReportAudioProblem("Audio", "failed to read DMA buffer; disabling audio DMA");
+                }
+                g_ai.enabled = false;
+                return;
+            }
+        }
+
+        if (callback != 0) {
+            // Pointer lookup avoids copying the registry record per audio block.
+            const auto* info = TranslatedFunctionRegistry::FindByAddressPtr(callback);
+            if (!info || !info->rawCpuInvoker) {
+                std::lock_guard<std::mutex> lock(g_ai.mutex);
+                if (!g_ai.loggedMissingCallback) {
+                    g_ai.loggedMissingCallback = true;
+                    ReportAudioProblem("Audio", "AI DMA callback not registered; skipping");
+                }
+            } else {
+                Memory::TryWrite32(kAICallbackBusyAddr, 1);
+                const auto stageCallback = std::chrono::steady_clock::now();
+                InvokeIndirectCpu(callback, cpu);
+                if (own) XnSndAfterCallback(cpu);
+                g_stageCallbackNanos.fetch_add(
+                    static_cast<uint64_t>((std::chrono::steady_clock::now() - stageCallback).count()),
+                    std::memory_order_relaxed);
+                Memory::TryWrite32(kAICallbackBusyAddr, 0);
+                AxDspHle::ServiceDeferredCallbacks();
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_ai.mutex);
+            startAddr = g_ai.startAddr;
+            length = g_ai.length;
+            callback = g_ai.callback;
+            sampleRate = g_ai.sampleRate;
+            g_ai.bytesLeft = g_ai.length;
+        }
+
+        if (++blocksCompleted >= kMaxBlocksPerTick) {
+            break;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_ai.mutex);
+        if (g_ai.length != 0) {
+            const double bytesRemaining = g_ai.length * (g_ai.accumulatorSeconds / blockDuration);
+            if (bytesRemaining < static_cast<double>(g_ai.length)) {
+                g_ai.bytesLeft = g_ai.length - static_cast<uint32_t>(bytesRemaining);
+            }
+        }
+        // a poll that finds the mixer busy leaves its blocks for the next one. While some are owed the next poll
+        // comes in 0.5 ms, not 2, so they go one by one as the mixer frees up and never reach the 4 that make the game wait.
+        g_audioPollGap = g_ai.accumulatorSeconds >= blockDuration ? 49875u / 2u : 2u * 49875u;
+        g_ai.tickActive = false;
+        activeTickReset.armed = false;
+    }
+    LogAudioBacklog(blocksCompleted, std::chrono::steady_clock::now() - drainStart, blockDuration);
+}
+
+namespace {
+
+// Wall-clock delta since the previous poll, from whichever pump ran it. All
+// pumps live on the guest thread, so the one thread_local cursor is shared and
+// no interval is ever counted twice or dropped between them.
+int64_t ConsumeAudioPollDeltaMicros()
+{
+    using Clock = std::chrono::steady_clock;
+    static thread_local Clock::time_point lastPoll = Clock::now();
+
+    const Clock::time_point now = Clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastPoll).count();
+    lastPoll = now;
+
+    if (elapsed < 0) {
+        elapsed = 0;
+    }
+
+    // Cap the catch-up interval after a debugger pause or host stall; backlog drains via
+    // kMaxBlocksPerTick per pass. Never return early on a zero delta: two scheduler passes
+    // can land in the same microsecond and the backlog still needs servicing.
+    constexpr int64_t kMaxPollDeltaMicros = 300'000;
+    return std::min(elapsed, kMaxPollDeltaMicros);
+}
+
+} // namespace
+
+// NSMBW_LOG_AUDIO_BACKLOG also times every scheduler poll (calls/s and total host time), the
+// ground truth for the profiler's attribution of idle-loop time to Audio_HLE_Poll.
+std::atomic<uint64_t> g_pollCalls{0};
+std::atomic<uint64_t> g_pollNanos{0};
+std::atomic<uint64_t> g_pollNanosAll{0};   // never reset: xenon_gx.cpp's hitch log
+
+// xenon_snd.cpp, on its thread.
+void Audio_HLE_TickOwed(CpuContext* ctx) { Audio_HLE_Tick(ctx, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros())); }
+
+void Audio_HLE_Poll(CpuContext* ctx)
+{
+    if (g_sndBusy) XnSndSyncSlow(ctx);
+    static const bool timed = std::getenv("NSMBW_LOG_AUDIO_BACKLOG") != nullptr
+#if defined(__PPC__)
+        || true
+#endif
+        ;
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    MusicAttenuation::TickGuest();
+    if (XnSndHeld()) return;
+#if defined(__PPC__)
+    DiagRecentCalls::g_inAudio = true;
+#endif
+    Audio_HLE_Tick(ctx, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros()));
+#if defined(__PPC__)
+    DiagRecentCalls::g_inAudio = false;
+#endif
+    if (timed) {
+        g_pollCalls.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t pollNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - start).count());
+        g_pollNanos.fetch_add(pollNs, std::memory_order_relaxed);
+        g_pollNanosAll.fetch_add(pollNs, std::memory_order_relaxed);
+    }
+}
+
+// an earlier build. The same, between two GX calls of the game's frame. The runtime's own interrupt flag stays off there: the
+// scheduler turns it off as the game thread wakes, and the game's OSRestoreInterrupts, translated, only sets its
+// context's MSR. So that is what is asked here, and the flag is on just for the tick. (Before, every one of these polls
+// was refused: 22 ms a frame without one, 6 blocks owed, and the game waiting for the mixer.) The callback gets a guest
+// stack of its own: r1 travels in host registers now, the context's may be an outer frame's.
+bool OS_HLE_SetInterruptsFlag(bool on) noexcept;
+void Audio_HLE_PollMid()
+{
+    CpuContext* const game = TryGetCpuContext();
+    static bool inside = false;
+    if (g_sndBusy || XnSndHeld()) return;
+    if (inside || game == nullptr || (game->msr & 0x8000u) == 0) return;
+    constexpr uint32_t kStack = 0x93FEF000u;   // in the 128 KB kept for the IOS (the effects' is at its end)
+    static const bool ok = Memory::Contains(kStack - 0x8000u, 0x8800u);
+    if (!ok) return;
+    inside = true;
+    const bool was = OS_HLE_SetInterruptsFlag(true);
+    {
+        GuestInterruptCallbackContext interrupt;
+        CpuContext* cpu = interrupt.get();
+        cpu->gpr[1] = kStack;
+        OS_HLE_BeginDeferredGuestCallbacks();
+        try { Audio_HLE_Tick(cpu, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros())); }
+        catch (...) { OS_HLE_EndDeferredGuestCallbacks(); OS_HLE_SetInterruptsFlag(was); inside = false; throw; }
+        OS_HLE_EndDeferredGuestCallbacks();
+    }
+    OS_HLE_SetInterruptsFlag(was);
+    inside = false;
+}
+
+void Audio_HLE_PollDeferred()
+{
+    if (g_sndBusy || XnSndHeld()) return;   // from either thread: it is being done
+    if (!OS_HLE_InterruptsEnabled()) {
+        // Leave the elapsed interval unconsumed so the next poll still sees it.
+        return;
+    }
+
+    GuestInterruptCallbackContext interrupt;
+    CpuContext* cpu = interrupt.get();
+
+    OS_HLE_BeginDeferredGuestCallbacks();
+    try {
+        Audio_HLE_Tick(cpu, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros()));
+    } catch (...) {
+        OS_HLE_EndDeferredGuestCallbacks();
+        throw;
+    }
+    OS_HLE_EndDeferredGuestCallbacks();
+}

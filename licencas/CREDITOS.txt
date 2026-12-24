@@ -1,0 +1,20 @@
+NEW SUPER MARIO BROS. WII - XBOX 360
+Port por Matherzin / Lil Matt
+
+Nao e um produto oficial nem tem ligacao com a Nintendo ou a Microsoft.
+Not an official product; not affiliated with Nintendo or Microsoft.
+
+FEITO COM / BUILT WITH
+- NSMBWiicompiled (github.com/ral1009/NSMBWiicompiled), a partir do WiiCompiled
+  (github.com/patchzyy/Wiicompiled) ........................ GPL-3.0 (GPL-3.0.txt)
+- Componentes do WiiCompiled (Dolphin, YamlDotNet e outros)  WiiCompiled-THIRD-PARTY-NOTICES.md
+- NSMBW-Decomp (github.com/NSMBW-Community/NSMBW-Decomp) ... referencia / reference
+- aurora (Luke Street) ..................................... MIT (aurora.txt)
+- xsdk (Mena), com codigo do libxenon e do Xenia ........... MIT / BSD-3
+                                       (xsdk.txt, xsdk-THIRD_PARTY_NOTICES.md)
+- SDL 3 .................................................... zlib (SDL3.txt)
+- Dear ImGui ............................................... MIT (imgui.txt)
+- Crypto++, pugixml, toml11, libco, xxHash ................. ver os arquivos / see the files
+- newlib ................................................... newlib.txt
+- GCC (libgcc, libstdc++) .................................. GPL-3.0 + GCC Runtime Library
+                                       Exception (GCC-RUNTIME-EXCEPTION.txt)

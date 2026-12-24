@@ -1,0 +1,15 @@
+diff --git a/imports/imports.txt b/imports/imports.txt
+index a16230b..6cb5c05 100644
+--- a/imports/imports.txt
++++ b/imports/imports.txt
+@@ -9,6 +9,10 @@ xboxkrnl.exe  0x010  ExGetXConfigSetting
+ xboxkrnl.exe  0x015  ExRegisterTitleTerminateNotification
+ xboxkrnl.exe  0x019  ExTerminateThread
+ xboxkrnl.exe  0x05A  KeDelayExecutionThread
++xboxkrnl.exe  0x054  KeCancelTimer
++xboxkrnl.exe  0x06F  KeInitializeDpc
++xboxkrnl.exe  0x075  KeInitializeTimerEx
++xboxkrnl.exe  0x0A7  KeSetTimerEx
+ xboxkrnl.exe  0x083  KeQueryPerformanceFrequency
+ xboxkrnl.exe  0x084  KeQuerySystemTime
+ xboxkrnl.exe  0x097  KeSetAffinityThread
