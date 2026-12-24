@@ -67,8 +67,8 @@ xenon/build.sh
 O resultado é `build/xenon/NSMBW360.xex`. Nas próximas vezes só recompila os `.cpp` alterados; se mudar um `.h`, use
 `xenon/build.sh clean`.
 
-Os números de desempenho do README são da versão final do port, compilada também com dados de perfil (PGO), que
-estes scripts ainda não usam. A sua build pode ficar um pouco mais lenta.
+Os números de desempenho do README foram medidos na versão final do port, no console. Estes scripts usam opções
+de compilação um pouco diferentes, e o desempenho da build feita com eles não foi medido.
 
 ## 6. Coloque no console
 

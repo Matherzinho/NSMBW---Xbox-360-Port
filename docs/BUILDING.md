@@ -67,8 +67,8 @@ xenon/build.sh
 The result is `build/xenon/NSMBW360.xex`. Later runs rebuild only the `.cpp` files you changed; after changing a `.h`,
 use `xenon/build.sh clean`.
 
-The README's performance figures are from the port's final version, also built with profile data (PGO), which these
-scripts don't use yet. Your build may be a little slower.
+The README's performance figures were measured on the port's final version, on the console. These scripts use
+slightly different compiler options, and the performance of a build made with them hasn't been measured.
 
 ## 6. Copy it to the console
 
